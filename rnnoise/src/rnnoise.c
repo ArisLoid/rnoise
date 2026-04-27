@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstring>
 #include <complex>
+#include <algorithm>
 
 #ifdef _WIN32
 #include <malloc.h>
@@ -9,8 +10,9 @@
 #include <stdlib.h>
 #endif
 
+#define PI 3.14159265358979323846f
 #define FFT_SIZE 512
-#define HOP_SIZE 120
+#define HOP_SIZE 256
 #define FRAME_SIZE 480
 #define NUM_BANDS 22
 
@@ -19,60 +21,85 @@ typedef std::complex<float> Complex;
 struct DenoiseState {
     float sampleRate;
     float maxAttenuation;
-    float noiseThreshold;
     float vadThreshold;
     
     int fftSize;
     int hopSize;
+    float overlapNorm;
     
     float* analysisWindow;
     float* synthesisWindow;
     Complex* fftBuffer;
-    float* lastPhase;
+    
+    float* inputBuffer;
+    float* outputBuffer;
+    int inputBufferPos;
+    int outputBufferPos;
+    
+    float* overlapBuffer;
+    int overlapWritePos;
+    
+    float* mag;
     float* magPrev;
+    float* magSpeech;
+    float* phase;
+    float* phasePrev;
+    float* phaseDeriv;
+    
     float* noiseEstimate;
+    float* noiseMin;
     float* noiseFloor;
     float* noiseSlope;
+    int* noiseHangCount;
+    
     float* priorSnr;
     float* postSnr;
     float* gain;
-    float* inputBuffer;
-    float* outputBuffer;
-    float* overlapBuffer;
-    
-    int inputBufferPos;
-    int outputBufferPos;
-    int overlapBufferPos;
-    
-    float vadProbability;
-    float lastVadProbability;
-    int silenceFrames;
+    float* gainPrev;
     
     float* bandGains;
+    float* bandPriorSnr;
     int* bandStart;
     int* bandEnd;
     float* bandCenterFreq;
     
-    float* noiseProfile;
-    int noiseProfileFrames;
-    bool isLearningNoise;
+    float vadProbability;
+    float vadProbabilitySmoothed;
+    float speechPresenceProb;
+    
+    int silenceFrames;
+    int speechFrames;
     
     float attackTime;
     float releaseTime;
     float attackCoeff;
     float releaseCoeff;
+    
+    int frameCount;
+    int initialized;
 };
 
-static void generateHannWindow(float* window, int size) {
-    for (int i = 0; i < size; i++) {
-        window[i] = 0.5f * (1.0f - cosf(2.0f * 3.14159265359f * i / (size - 1)));
-    }
+static const float LOG_FLOOR = -60.0f;
+static const float EPS = 1e-10f;
+static const float MIN_NS = 1e-10f;
+static const int NOISE_HANG_FRAMES = 8;
+static const float ALPHA_N = 0.9f;
+static const float ALPHA_N_MIN = 0.995f;
+static const float ALPHA_S = 0.98f;
+static const float G_MAX = 1.0f;
+
+static float fast_log10(float x) {
+    if (x <= 0.0f) return LOG_FLOOR;
+    return log10f(x);
 }
 
-static void generateSineWindow(float* window, int size) {
-    for (int i = 0; i < size; i++) {
-        window[i] = sinf(3.14159265359f * (i + 0.5f) / size);
-    }
+static float fast_log2(float x) {
+    if (x <= 0.0f) return LOG_FLOOR;
+    return logf(x) / 0.69314718056f;
+}
+
+static float fast_pow10(float x) {
+    return powf(10.0f, x);
 }
 
 static void fft(Complex* data, int size, bool inverse) {
@@ -87,10 +114,10 @@ static void fft(Complex* data, int size, bool inverse) {
     }
     
     for (int len = 2; len <= n; len <<= 1) {
-        float ang = 2 * 3.14159265359f / len * (inverse ? -1 : 1);
+        float ang = 2.0f * PI / len * (inverse ? -1.0f : 1.0f);
         Complex wlen(cosf(ang), sinf(ang));
         for (int i = 0; i < n; i += len) {
-            Complex w(1);
+            Complex w(1.0f);
             for (int j = 0; j < len / 2; j++) {
                 Complex u = data[i + j];
                 Complex v = data[i + j + len/2] * w;
@@ -102,30 +129,46 @@ static void fft(Complex* data, int size, bool inverse) {
     }
     
     if (inverse) {
+        float invN = 1.0f / size;
         for (int i = 0; i < n; i++)
-            data[i] /= n;
+            data[i] *= invN;
+    }
+}
+
+static void generateHannWindow(float* window, int size) {
+    for (int i = 0; i < size; i++) {
+        window[i] = 0.5f * (1.0f - cosf(2.0f * PI * i / (size - 1)));
     }
 }
 
 static void initBandIndices(DenoiseState* st) {
-    float barkBands[] = {
-        20, 50, 100, 150, 200, 250, 300, 400, 500, 600, 700,
-        800, 900, 1000, 1200, 1400, 1600, 1900, 2200, 2500,
-        3000, 4000
+    float barkEdges[] = {
+        20.0f, 50.0f, 100.0f, 150.0f, 200.0f, 250.0f, 300.0f, 400.0f, 500.0f, 
+        600.0f, 700.0f, 800.0f, 900.0f, 1000.0f, 1200.0f, 1400.0f, 1600.0f, 
+        1900.0f, 2200.0f, 2500.0f, 3000.0f, 4000.0f, 8000.0f
     };
     
+    int nyquistBin = st->fftSize / 2;
+    float binToFreq = st->sampleRate / st->fftSize;
+    
     st->bandStart[0] = 0;
-    for (int i = 0; i < NUM_BANDS; i++) {
-        float freq = barkBands[i];
-        int bin = (int)(freq * st->fftSize / st->sampleRate);
-        if (bin < 1) bin = 1;
-        if (bin > st->fftSize / 2 - 1) bin = st->fftSize / 2 - 1;
-        st->bandEnd[i] = bin;
-        if (i > 0) st->bandStart[i] = st->bandEnd[i-1] + 1;
-        st->bandCenterFreq[i] = freq;
+    for (int b = 0; b < NUM_BANDS; b++) {
+        int edgeBin = (int)(barkEdges[b + 1] / binToFreq + 0.5f);
+        if (edgeBin > nyquistBin) edgeBin = nyquistBin;
+        if (edgeBin < 1) edgeBin = 1;
+        st->bandEnd[b] = edgeBin;
+        
+        if (b > 0) {
+            st->bandStart[b] = st->bandEnd[b - 1] + 1;
+            if (st->bandStart[b] > st->bandEnd[b]) {
+                st->bandStart[b] = st->bandEnd[b];
+            }
+        }
+        
+        st->bandCenterFreq[b] = (barkEdges[b] + barkEdges[b + 1]) * 0.5f;
     }
     st->bandStart[0] = 0;
-    st->bandEnd[NUM_BANDS-1] = st->fftSize / 2;
+    st->bandEnd[NUM_BANDS - 1] = nyquistBin;
 }
 
 DenoiseState* rnnoise_create(void* model) {
@@ -135,46 +178,58 @@ DenoiseState* rnnoise_create(void* model) {
     memset(st, 0, sizeof(DenoiseState));
     
     st->sampleRate = RNNOISE_SAMPLE_RATE;
-    st->maxAttenuation = 20.0f;
-    st->noiseThreshold = 0.5f;
+    st->maxAttenuation = 30.0f;
     st->vadThreshold = 0.5f;
     st->fftSize = FFT_SIZE;
     st->hopSize = HOP_SIZE;
+    st->overlapNorm = 2.0f;
     
-    st->attackTime = 0.005f;
-    st->releaseTime = 0.05f;
+    st->attackTime = 0.002f;
+    st->releaseTime = 0.04f;
     st->attackCoeff = expf(-1.0f / (st->sampleRate / st->hopSize * st->attackTime));
     st->releaseCoeff = expf(-1.0f / (st->sampleRate / st->hopSize * st->releaseTime));
     
     st->analysisWindow = (float*)malloc(st->fftSize * sizeof(float));
     st->synthesisWindow = (float*)malloc(st->fftSize * sizeof(float));
     st->fftBuffer = (Complex*)malloc(st->fftSize * sizeof(Complex));
-    st->lastPhase = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    
+    st->inputBuffer = (float*)malloc(st->fftSize * sizeof(float));
+    st->outputBuffer = (float*)malloc(st->fftSize * 2 * sizeof(float));
+    st->overlapBuffer = (float*)malloc(st->fftSize * sizeof(float));
+    
+    st->mag = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
     st->magPrev = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->magSpeech = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->phase = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->phasePrev = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->phaseDeriv = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    
     st->noiseEstimate = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->noiseMin = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
     st->noiseFloor = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
     st->noiseSlope = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->noiseHangCount = (int*)malloc((st->fftSize / 2 + 1) * sizeof(int));
+    
     st->priorSnr = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
     st->postSnr = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
     st->gain = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
-    st->inputBuffer = (float*)malloc(st->fftSize * sizeof(float));
-    st->outputBuffer = (float*)malloc(st->fftSize * sizeof(float));
-    st->overlapBuffer = (float*)malloc(st->fftSize * sizeof(float));
+    st->gainPrev = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
     
     st->bandStart = (int*)malloc(NUM_BANDS * sizeof(int));
     st->bandEnd = (int*)malloc(NUM_BANDS * sizeof(int));
     st->bandCenterFreq = (float*)malloc(NUM_BANDS * sizeof(float));
     st->bandGains = (float*)malloc(NUM_BANDS * sizeof(float));
-    
-    st->noiseProfile = (float*)malloc((st->fftSize / 2 + 1) * sizeof(float));
+    st->bandPriorSnr = (float*)malloc(NUM_BANDS * sizeof(float));
     
     if (!st->analysisWindow || !st->synthesisWindow || !st->fftBuffer ||
-        !st->lastPhase || !st->magPrev || !st->noiseEstimate ||
-        !st->noiseFloor || !st->noiseSlope || !st->priorSnr ||
-        !st->postSnr || !st->gain || !st->inputBuffer ||
-        !st->outputBuffer || !st->overlapBuffer ||
+        !st->inputBuffer || !st->outputBuffer || !st->overlapBuffer ||
+        !st->mag || !st->magPrev || !st->magSpeech ||
+        !st->phase || !st->phasePrev || !st->phaseDeriv ||
+        !st->noiseEstimate || !st->noiseMin || !st->noiseFloor ||
+        !st->noiseSlope || !st->noiseHangCount ||
+        !st->priorSnr || !st->postSnr || !st->gain || !st->gainPrev ||
         !st->bandStart || !st->bandEnd || !st->bandCenterFreq ||
-        !st->bandGains || !st->noiseProfile) {
+        !st->bandGains || !st->bandPriorSnr) {
         rnnoise_destroy(st);
         return nullptr;
     }
@@ -184,34 +239,47 @@ DenoiseState* rnnoise_create(void* model) {
     
     initBandIndices(st);
     
-    for (int i = 0; i <= st->fftSize / 2; i++) {
-        st->noiseEstimate[i] = 0.0001f;
-        st->noiseFloor[i] = 0.0001f;
+    int nyquist = st->fftSize / 2;
+    for (int i = 0; i <= nyquist; i++) {
+        st->noiseEstimate[i] = 1e-5f;
+        st->noiseMin[i] = 1e-5f;
+        st->noiseFloor[i] = 1e-5f;
         st->noiseSlope[i] = 0.0f;
+        st->noiseHangCount[i] = 0;
+        
         st->priorSnr[i] = 0.0f;
         st->postSnr[i] = 0.0f;
         st->gain[i] = 1.0f;
-        st->lastPhase[i] = 0.0f;
+        st->gainPrev[i] = 1.0f;
+        
         st->magPrev[i] = 0.0f;
-        st->noiseProfile[i] = 0.0001f;
+        st->magSpeech[i] = 0.0f;
+        st->phase[i] = 0.0f;
+        st->phasePrev[i] = 0.0f;
+        st->phaseDeriv[i] = 0.0f;
     }
     
-    for (int i = 0; i < NUM_BANDS; i++) {
-        st->bandGains[i] = 1.0f;
+    for (int b = 0; b < NUM_BANDS; b++) {
+        st->bandGains[b] = 1.0f;
+        st->bandPriorSnr[b] = 0.0f;
     }
     
     memset(st->inputBuffer, 0, st->fftSize * sizeof(float));
-    memset(st->outputBuffer, 0, st->fftSize * sizeof(float));
+    memset(st->outputBuffer, 0, st->fftSize * 2 * sizeof(float));
     memset(st->overlapBuffer, 0, st->fftSize * sizeof(float));
     
     st->inputBufferPos = 0;
     st->outputBufferPos = 0;
-    st->overlapBufferPos = 0;
-    st->vadProbability = 1.0f;
-    st->lastVadProbability = 1.0f;
+    st->overlapWritePos = 0;
+    
+    st->vadProbability = 0.0f;
+    st->vadProbabilitySmoothed = 0.0f;
+    st->speechPresenceProb = 0.5f;
+    
     st->silenceFrames = 100;
-    st->noiseProfileFrames = 0;
-    st->isLearningNoise = false;
+    st->speechFrames = 0;
+    st->frameCount = 0;
+    st->initialized = 0;
     
     return st;
 }
@@ -222,107 +290,172 @@ void rnnoise_destroy(DenoiseState* st) {
     free(st->analysisWindow);
     free(st->synthesisWindow);
     free(st->fftBuffer);
-    free(st->lastPhase);
-    free(st->magPrev);
-    free(st->noiseEstimate);
-    free(st->noiseFloor);
-    free(st->noiseSlope);
-    free(st->priorSnr);
-    free(st->postSnr);
-    free(st->gain);
     free(st->inputBuffer);
     free(st->outputBuffer);
     free(st->overlapBuffer);
+    
+    free(st->mag);
+    free(st->magPrev);
+    free(st->magSpeech);
+    free(st->phase);
+    free(st->phasePrev);
+    free(st->phaseDeriv);
+    
+    free(st->noiseEstimate);
+    free(st->noiseMin);
+    free(st->noiseFloor);
+    free(st->noiseSlope);
+    free(st->noiseHangCount);
+    
+    free(st->priorSnr);
+    free(st->postSnr);
+    free(st->gain);
+    free(st->gainPrev);
+    
     free(st->bandStart);
     free(st->bandEnd);
     free(st->bandCenterFreq);
     free(st->bandGains);
-    free(st->noiseProfile);
+    free(st->bandPriorSnr);
+    
     free(st);
 }
 
-static float estimateNoiseFloor(float* noiseEstimate, int fftSize) {
-    float noisePower = 0.0f;
-    for (int i = 0; i <= fftSize / 2; i++) {
-        noisePower += noiseEstimate[i];
+static void calculateMagnitudeAndPhase(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    
+    for (int i = 0; i <= nyquist; i++) {
+        float re = st->fftBuffer[i].real();
+        float im = st->fftBuffer[i].imag();
+        
+        st->mag[i] = sqrtf(re * re + im * im);
+        st->phase[i] = atan2f(im, re);
     }
-    return noisePower / (fftSize / 2 + 1);
 }
 
-static float calculateVAD(DenoiseState* st, float* magnitude, int fftSize) {
-    float totalEnergy = 0.0f;
-    float noiseEnergy = 0.0f;
-    float speechLikeEnergy = 0.0f;
+static void estimateNoiseMCRA(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    float alphaN = ALPHA_N;
     
-    for (int i = 0; i <= fftSize / 2; i++) {
-        totalEnergy += magnitude[i] * magnitude[i];
-        noiseEnergy += st->noiseEstimate[i] * st->noiseEstimate[i];
+    for (int i = 0; i <= nyquist; i++) {
+        float Y = st->mag[i] * st->mag[i];
+        float Y_prev = st->magPrev[i] * st->magPrev[i];
+        
+        float Y_min = st->noiseMin[i];
+        float Y_tmp = fminf(Y, Y_prev);
+        
+        Y_min = alphaN * Y_min + (1.0f - alphaN) * Y_tmp;
+        
+        float lambda_d = Y_min;
+        float ratio = Y / (lambda_d + EPS);
+        
+        if (ratio < 1.5f && ratio > 0.5f) {
+            st->noiseHangCount[i] = NOISE_HANG_FRAMES;
+        } else if (st->noiseHangCount[i] > 0) {
+            st->noiseHangCount[i]--;
+        }
+        
+        if (st->noiseHangCount[i] > 0) {
+            st->noiseEstimate[i] = ALPHA_N_MIN * st->noiseEstimate[i] + 
+                                    (1.0f - ALPHA_N_MIN) * Y;
+        } else if (ratio < 3.0f) {
+            st->noiseEstimate[i] = 0.95f * st->noiseEstimate[i] + 0.05f * Y;
+        }
+        
+        st->noiseMin[i] = Y_min;
     }
+}
+
+static float calculateVADFeature(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    
+    float totalLogEnergy = 0.0f;
+    float noiseLogEnergy = 0.0f;
+    int validBins = 0;
+    
+    for (int i = 1; i <= nyquist; i++) {
+        float freq = (float)i * st->sampleRate / st->fftSize;
+        if (freq > 80.0f && freq < 8000.0f) {
+            float Ypow = st->mag[i] * st->mag[i] + EPS;
+            float Npow = st->noiseEstimate[i] + EPS;
+            
+            totalLogEnergy += fast_log10(Ypow);
+            noiseLogEnergy += fast_log10(Npow);
+            validBins++;
+        }
+    }
+    
+    float avgLogEnergy = validBins > 0 ? totalLogEnergy / validBins : 0.0f;
+    float avgNoiseLogEnergy = validBins > 0 ? noiseLogEnergy / validBins : 0.0f;
+    float snrDb = avgLogEnergy - avgNoiseLogEnergy;
+    
+    float spectralFlatnessMeasure = 0.0f;
+    {
+        float logSum = 0.0f;
+        float linearSum = 0.0f;
+        int count = 0;
+        
+        for (int i = 6; i <= nyquist && i < 200; i++) {
+            float Ypow = st->mag[i] * st->mag[i];
+            if (Ypow > EPS) {
+                logSum += fast_log10(Ypow);
+                linearSum += Ypow;
+                count++;
+            }
+        }
+        
+        if (count > 0 && linearSum > EPS) {
+            float logAvg = logSum / count;
+            float linearAvg = linearSum / count;
+            float logLinearAvg = fast_log10(linearAvg);
+            spectralFlatnessMeasure = logAvg - logLinearAvg;
+        }
+    }
+    
+    float bandEnergy[NUM_BANDS] = {0.0f};
+    float bandNoiseEnergy[NUM_BANDS] = {0.0f};
+    float bandSnr[NUM_BANDS] = {0.0f};
     
     for (int b = 0; b < NUM_BANDS; b++) {
         int start = st->bandStart[b];
         int end = st->bandEnd[b];
-        float bandEnergy = 0.0f;
-        float bandNoise = 0.0f;
+        int count = 0;
         
-        for (int i = start; i <= end && i <= fftSize / 2; i++) {
-            bandEnergy += magnitude[i] * magnitude[i];
-            bandNoise += st->noiseEstimate[i] * st->noiseEstimate[i];
+        for (int i = start; i <= end && i <= nyquist; i++) {
+            bandEnergy[b] += st->mag[i] * st->mag[i];
+            bandNoiseEnergy[b] += st->noiseEstimate[i];
+            count++;
         }
         
-        if (bandNoise > 0.00001f) {
-            float snr = bandEnergy / bandNoise;
-            if (st->bandCenterFreq[b] > 100.0f && st->bandCenterFreq[b] < 4000.0f) {
-                speechLikeEnergy += snr * (1.0f / (1.0f + powf((st->bandCenterFreq[b] - 1500.0f) / 2000.0f, 2)));
-            }
+        if (count > 0 && bandNoiseEnergy[b] > EPS) {
+            bandSnr[b] = 10.0f * fast_log10(bandEnergy[b] / bandNoiseEnergy[b] + 1.0f);
         }
     }
     
-    float snrRatio = 1.0f;
-    if (noiseEnergy > 0.00001f) {
-        snrRatio = totalEnergy / noiseEnergy;
+    float speechBandSnr = 0.0f;
+    int speechBandCount = 0;
+    
+    for (int b = 0; b < NUM_BANDS; b++) {
+        if (st->bandCenterFreq[b] > 100.0f && st->bandCenterFreq[b] < 4000.0f) {
+            speechBandSnr += bandSnr[b];
+            speechBandCount++;
+        }
+    }
+    if (speechBandCount > 0) {
+        speechBandSnr /= speechBandCount;
     }
     
     float vadFeature = 0.0f;
     
-    if (snrRatio > 1.5f) {
-        vadFeature += 0.3f;
-    }
-    if (snrRatio > 2.0f) {
-        vadFeature += 0.2f;
-    }
-    if (snrRatio > 3.0f) {
-        vadFeature += 0.2f;
-    }
+    if (snrDb > 3.0f) vadFeature += 0.2f;
+    if (snrDb > 6.0f) vadFeature += 0.15f;
+    if (snrDb > 10.0f) vadFeature += 0.15f;
     
-    if (speechLikeEnergy > 10.0f) {
-        vadFeature += 0.3f;
-    }
+    if (spectralFlatnessMeasure < -4.0f) vadFeature += 0.15f;
+    else if (spectralFlatnessMeasure < -2.0f) vadFeature += 0.1f;
     
-    float spectralFlatness = 1.0f;
-    {
-        float geometricMean = 1.0f;
-        float arithmeticMean = 0.0f;
-        int count = 0;
-        for (int i = 1; i <= fftSize / 2; i++) {
-            if (magnitude[i] > 0.00001f) {
-                geometricMean *= magnitude[i];
-                arithmeticMean += magnitude[i];
-                count++;
-            }
-        }
-        if (count > 0 && arithmeticMean > 0.00001f) {
-            geometricMean = powf(geometricMean, 1.0f / count);
-            arithmeticMean /= count;
-            spectralFlatness = geometricMean / arithmeticMean;
-        }
-    }
-    
-    if (spectralFlatness < 0.5f) {
-        vadFeature += 0.2f;
-    }
-    
-    vadFeature = vadFeature * st->vadThreshold + (1.0f - st->vadThreshold) * 0.5f;
+    if (speechBandSnr > 5.0f) vadFeature += 0.2f;
+    if (speechBandSnr > 10.0f) vadFeature += 0.15f;
     
     if (vadFeature > 1.0f) vadFeature = 1.0f;
     if (vadFeature < 0.0f) vadFeature = 0.0f;
@@ -330,223 +463,243 @@ static float calculateVAD(DenoiseState* st, float* magnitude, int fftSize) {
     return vadFeature;
 }
 
-static void updateNoiseEstimate(DenoiseState* st, float* magnitude, int fftSize, float vadProb) {
-    const float alphaSpeech = 0.98f;
-    const float alphaNoise = 0.8f;
-    const float alphaNoiseLearn = 0.9f;
+static void calculateWienerGainDecisionDirected(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    float maxAttenLinear = fast_pow10(-st->maxAttenuation / 20.0f);
+    float alpha = 0.98f;
     
-    for (int i = 0; i <= fftSize / 2; i++) {
-        float mag = magnitude[i];
-        float prevEst = st->noiseEstimate[i];
+    for (int i = 0; i <= nyquist; i++) {
+        float Ypow = st->mag[i] * st->mag[i] + EPS;
+        float Npow = st->noiseEstimate[i] + EPS;
         
-        if (vadProb < 0.3f || st->isLearningNoise) {
-            float alpha = st->isLearningNoise ? alphaNoiseLearn : alphaNoise;
-            st->noiseEstimate[i] = alpha * prevEst + (1.0f - alpha) * mag;
+        float postSnrLin = Ypow / Npow - 1.0f;
+        if (postSnrLin < 0.0f) postSnrLin = 0.0f;
+        st->postSnr[i] = postSnrLin;
+        
+        float G_prev = st->gainPrev[i] * st->gainPrev[i];
+        float priorSnrLin = alpha * G_prev * st->priorSnr[i] + 
+                            (1.0f - alpha) * fmaxf(postSnrLin, 0.0f);
+        if (priorSnrLin < 0.0f) priorSnrLin = 0.0f;
+        st->priorSnr[i] = priorSnrLin;
+        
+        float xi_hat = priorSnrLin;
+        float gamma_hat = postSnrLin + 1.0f;
+        
+        float G = xi_hat / (xi_hat + 1.0f);
+        
+        float v = xi_hat * gamma_hat / (xi_hat + 1.0f);
+        if (v > 30.0f) v = 30.0f;
+        
+        float gainFactor = G;
+        if (v > 0.0f) {
+            float exp_v = expf(-v);
+            gainFactor = G * (1.0f + v * exp_v / (1.0f - exp_v));
+        }
+        
+        if (gainFactor < maxAttenLinear) gainFactor = maxAttenLinear;
+        if (gainFactor > G_MAX) gainFactor = G_MAX;
+        
+        if (gainFactor < st->gainPrev[i]) {
+            st->gain[i] = st->attackCoeff * st->gainPrev[i] + 
+                          (1.0f - st->attackCoeff) * gainFactor;
+        } else {
+            st->gain[i] = st->releaseCoeff * st->gainPrev[i] + 
+                          (1.0f - st->releaseCoeff) * gainFactor;
+        }
+    }
+}
+
+static void applyBandSmoothing(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    
+    for (int b = 0; b < NUM_BANDS; b++) {
+        int start = st->bandStart[b];
+        int end = st->bandEnd[b];
+        float avgGain = 0.0f;
+        int count = 0;
+        
+        for (int i = start; i <= end && i <= nyquist; i++) {
+            avgGain += st->gain[i];
+            count++;
+        }
+        
+        if (count > 0) {
+            avgGain /= count;
+            st->bandGains[b] = avgGain;
             
-            if (st->isLearningNoise) {
-                st->noiseProfile[i] = st->noiseEstimate[i];
-            }
-        } else {
-            if (mag < prevEst * 1.5f) {
-                st->noiseEstimate[i] = alphaSpeech * prevEst + (1.0f - alphaSpeech) * mag;
+            for (int i = start; i <= end && i <= nyquist; i++) {
+                st->gain[i] = avgGain;
             }
         }
-        
-        if (st->noiseEstimate[i] < 0.00001f) {
-            st->noiseEstimate[i] = 0.00001f;
-        }
-    }
-    
-    if (st->isLearningNoise) {
-        st->noiseProfileFrames++;
     }
 }
 
-static void calculateWienerGain(DenoiseState* st, float* magnitude, int fftSize, float vadProb) {
-    const float priorSnrFactor = 0.98f;
-    const float snrFloor = 0.01f;
-    float maxAttenLinear = powf(10.0f, -st->maxAttenuation / 20.0f);
+static void applyFrequencySmoothing(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    float* smoothedGain = (float*)alloca((nyquist + 1) * sizeof(float));
+    int window = 3;
     
-    for (int b = 0; b < NUM_BANDS; b++) {
-        int start = st->bandStart[b];
-        int end = st->bandEnd[b];
-        float bandSignal = 0.0f;
-        float bandNoise = 0.0f;
-        
-        for (int i = start; i <= end && i <= fftSize / 2; i++) {
-            bandSignal += magnitude[i] * magnitude[i];
-            bandNoise += st->noiseEstimate[i] * st->noiseEstimate[i];
-        }
-        
-        if (bandNoise < 0.00001f) bandNoise = 0.00001f;
-        
-        float postSnrBand = bandSignal / bandNoise - 1.0f;
-        if (postSnrBand < snrFloor) postSnrBand = snrFloor;
-        
-        float priorSnrBand = priorSnrFactor * st->priorSnr[b] + (1.0f - priorSnrFactor) * postSnrBand;
-        
-        float gainBand = priorSnrBand / (priorSnrBand + 1.0f);
-        
-        float vadMod = 0.5f + 0.5f * vadProb;
-        gainBand = gainBand * vadMod + (1.0f - vadMod) * maxAttenLinear;
-        
-        if (st->bandCenterFreq[b] < 100.0f) {
-            gainBand *= 0.7f;
-        }
-        if (st->bandCenterFreq[b] > 6000.0f) {
-            float highFreqFactor = 1.0f - (st->bandCenterFreq[b] - 6000.0f) / 18000.0f;
-            if (highFreqFactor < 0.3f) highFreqFactor = 0.3f;
-            gainBand *= highFreqFactor;
-        }
-        
-        if (gainBand < maxAttenLinear) gainBand = maxAttenLinear;
-        if (gainBand > 1.0f) gainBand = 1.0f;
-        
-        float targetGain = gainBand;
-        if (targetGain < st->bandGains[b]) {
-            st->bandGains[b] = st->attackCoeff * st->bandGains[b] + (1.0f - st->attackCoeff) * targetGain;
-        } else {
-            st->bandGains[b] = st->releaseCoeff * st->bandGains[b] + (1.0f - st->releaseCoeff) * targetGain;
-        }
-        
-        st->priorSnr[b] = priorSnrBand;
-    }
-    
-    for (int b = 0; b < NUM_BANDS; b++) {
-        int start = st->bandStart[b];
-        int end = st->bandEnd[b];
-        float bandGain = st->bandGains[b];
-        
-        for (int i = start; i <= end && i <= fftSize / 2; i++) {
-            st->gain[i] = bandGain;
-        }
-    }
-    
-    st->gain[0] = st->gain[1];
-    st->gain[fftSize / 2] = st->gain[fftSize / 2 - 1];
-}
-
-static void applyGainSmoothing(DenoiseState* st, float* gain, int fftSize) {
-    float smoothedGain[513];
-    int smoothWindow = 3;
-    
-    for (int i = 0; i <= fftSize / 2; i++) {
+    for (int i = 0; i <= nyquist; i++) {
         float sum = 0.0f;
         int count = 0;
-        for (int j = -smoothWindow; j <= smoothWindow; j++) {
+        
+        for (int j = -window; j <= window; j++) {
             int idx = i + j;
-            if (idx >= 0 && idx <= fftSize / 2) {
-                sum += gain[idx];
+            if (idx >= 0 && idx <= nyquist) {
+                sum += st->gain[idx];
                 count++;
             }
         }
-        smoothedGain[i] = sum / count;
+        
+        smoothedGain[i] = count > 0 ? sum / count : st->gain[i];
     }
     
-    for (int i = 0; i <= fftSize / 2; i++) {
-        gain[i] = smoothedGain[i];
+    for (int i = 0; i <= nyquist; i++) {
+        st->gain[i] = smoothedGain[i];
     }
+}
+
+static void processPhaseContinuity(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    float binToFreq = st->sampleRate / st->fftSize;
+    float frameTime = (float)st->hopSize / st->sampleRate;
+    
+    for (int i = 0; i <= nyquist; i++) {
+        float expectedPhaseInc = 2.0f * PI * binToFreq * i * frameTime;
+        
+        if (st->initialized) {
+            float phaseDiff = st->phase[i] - st->phasePrev[i];
+            
+            while (phaseDiff > PI) phaseDiff -= 2.0f * PI;
+            while (phaseDiff < -PI) phaseDiff += 2.0f * PI;
+            
+            float phaseError = phaseDiff - st->phaseDeriv[i];
+            st->phaseDeriv[i] += 0.1f * phaseError;
+        }
+        
+        st->phaseDeriv[i] = expectedPhaseInc;
+        st->phasePrev[i] = st->phase[i];
+    }
+}
+
+static void applyGainAndReconstruct(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    
+    for (int i = 0; i <= nyquist; i++) {
+        float G = st->gain[i];
+        float newMag = st->mag[i] * G;
+        
+        st->fftBuffer[i] = Complex(newMag * cosf(st->phase[i]),
+                                   newMag * sinf(st->phase[i]));
+    }
+    
+    for (int i = nyquist + 1; i < st->fftSize; i++) {
+        int conjugateIdx = st->fftSize - i;
+        st->fftBuffer[i] = std::conj(st->fftBuffer[conjugateIdx]);
+    }
+    
+    fft(st->fftBuffer, st->fftSize, true);
+    
+    for (int i = 0; i < st->fftSize; i++) {
+        float processed = st->fftBuffer[i].real() * st->synthesisWindow[i];
+        int idx = (st->overlapWritePos + i) % st->fftSize;
+        st->overlapBuffer[idx] += processed * st->overlapNorm;
+    }
+}
+
+static void updateHistory(DenoiseState* st) {
+    int nyquist = st->fftSize / 2;
+    
+    for (int i = 0; i <= nyquist; i++) {
+        st->magPrev[i] = st->mag[i];
+        st->gainPrev[i] = st->gain[i];
+    }
+    
+    st->initialized = 1;
+    st->frameCount++;
 }
 
 int rnnoise_process_frame(DenoiseState* st, float* out, const float* in) {
     if (!st || !out || !in) return -1;
     
     int samplesToProcess = FRAME_SIZE;
-    int outputSamples = 0;
+    int outIdx = 0;
     
     for (int s = 0; s < samplesToProcess; s++) {
-        st->inputBuffer[st->inputBufferPos++] = in[s];
+        int inputWriteIdx = st->fftSize - st->hopSize + st->inputBufferPos;
+        st->inputBuffer[inputWriteIdx] = in[s];
+        st->inputBufferPos++;
         
         if (st->inputBufferPos >= st->hopSize) {
-            int shift = st->inputBufferPos;
-            for (int i = 0; i < st->fftSize - shift; i++) {
-                st->inputBuffer[i] = st->inputBuffer[i + shift];
-            }
-            
             for (int i = 0; i < st->fftSize; i++) {
                 st->fftBuffer[i] = st->inputBuffer[i] * st->analysisWindow[i];
             }
             
             fft(st->fftBuffer, st->fftSize, false);
             
-            float magnitude[513];
-            float phase[513];
+            calculateMagnitudeAndPhase(st);
             
-            for (int i = 0; i <= st->fftSize / 2; i++) {
-                magnitude[i] = std::abs(st->fftBuffer[i]);
-                phase[i] = std::arg(st->fftBuffer[i]);
-            }
-            
-            float vadProb = calculateVAD(st, magnitude, st->fftSize);
-            
-            if (vadProb < 0.3f) {
-                st->silenceFrames++;
+            if (st->frameCount < 10) {
+                int nyquist = st->fftSize / 2;
+                for (int i = 0; i <= nyquist; i++) {
+                    float Ypow = st->mag[i] * st->mag[i];
+                    st->noiseEstimate[i] = 0.9f * st->noiseEstimate[i] + 0.1f * Ypow;
+                    st->noiseMin[i] = st->noiseEstimate[i];
+                }
+                for (int i = 0; i <= st->fftSize / 2; i++) {
+                    st->gain[i] = 1.0f;
+                }
             } else {
-                st->silenceFrames = 0;
+                estimateNoiseMCRA(st);
+                
+                float vadProb = calculateVADFeature(st);
+                st->vadProbability = vadProb;
+                st->vadProbabilitySmoothed = 0.8f * st->vadProbabilitySmoothed + 0.2f * vadProb;
+                
+                if (vadProb < 0.3f) {
+                    st->silenceFrames++;
+                    st->speechFrames = 0;
+                } else {
+                    st->speechFrames++;
+                    st->silenceFrames = 0;
+                }
+                
+                calculateWienerGainDecisionDirected(st);
+                applyBandSmoothing(st);
+                applyFrequencySmoothing(st);
+                processPhaseContinuity(st);
             }
             
-            st->lastVadProbability = st->vadProbability;
-            st->vadProbability = 0.8f * st->vadProbability + 0.2f * vadProb;
-            
-            if (st->silenceFrames > 10) {
-                updateNoiseEstimate(st, magnitude, st->fftSize, 0.0f);
-            } else {
-                updateNoiseEstimate(st, magnitude, st->fftSize, st->vadProbability);
-            }
-            
-            calculateWienerGain(st, magnitude, st->fftSize, st->vadProbability);
-            applyGainSmoothing(st, st->gain, st->fftSize);
-            
-            for (int i = 0; i <= st->fftSize / 2; i++) {
-                float g = st->gain[i];
-                st->fftBuffer[i] = Complex(magnitude[i] * g * cosf(phase[i]),
-                                           magnitude[i] * g * sinf(phase[i]));
-            }
-            
-            for (int i = st->fftSize / 2 + 1; i < st->fftSize; i++) {
-                int conjugateIdx = st->fftSize - i;
-                st->fftBuffer[i] = std::conj(st->fftBuffer[conjugateIdx]);
-            }
-            
-            fft(st->fftBuffer, st->fftSize, true);
-            
-            for (int i = 0; i < st->fftSize; i++) {
-                float processed = st->fftBuffer[i].real() * st->synthesisWindow[i];
-                st->overlapBuffer[(st->overlapBufferPos + i) % st->fftSize] += processed;
-            }
+            applyGainAndReconstruct(st);
             
             for (int i = 0; i < st->hopSize; i++) {
-                int idx = (st->overlapBufferPos + i) % st->fftSize;
-                if (st->outputBufferPos < st->fftSize) {
-                    st->outputBuffer[st->outputBufferPos++] = st->overlapBuffer[idx];
+                int readIdx = (st->overlapWritePos + i) % st->fftSize;
+                float sample = st->overlapBuffer[readIdx];
+                
+                if (sample > 1.0f) sample = 1.0f;
+                else if (sample < -1.0f) sample = -1.0f;
+                
+                if (outIdx < FRAME_SIZE) {
+                    out[outIdx++] = sample;
                 }
-                st->overlapBuffer[idx] = 0.0f;
+                
+                st->overlapBuffer[readIdx] = 0.0f;
             }
             
-            st->overlapBufferPos = (st->overlapBufferPos + st->hopSize) % st->fftSize;
-            st->inputBufferPos = st->fftSize - st->hopSize;
+            st->overlapWritePos = (st->overlapWritePos + st->hopSize) % st->fftSize;
+            
+            for (int i = 0; i < st->fftSize - st->hopSize; i++) {
+                st->inputBuffer[i] = st->inputBuffer[i + st->hopSize];
+            }
+            
+            st->inputBufferPos = 0;
+            
+            updateHistory(st);
         }
     }
     
-    int samplesToCopy = (outputSamples < st->outputBufferPos) ? outputSamples : st->outputBufferPos;
-    if (samplesToCopy > FRAME_SIZE) samplesToCopy = FRAME_SIZE;
-    
-    for (int i = 0; i < FRAME_SIZE; i++) {
-        if (i < st->outputBufferPos) {
-            out[i] = st->outputBuffer[i];
-        } else {
-            out[i] = 0.0f;
-        }
-    }
-    
-    int remaining = st->outputBufferPos - FRAME_SIZE;
-    if (remaining > 0) {
-        for (int i = 0; i < remaining; i++) {
-            st->outputBuffer[i] = st->outputBuffer[i + FRAME_SIZE];
-        }
-        st->outputBufferPos = remaining;
-    } else {
-        st->outputBufferPos = 0;
+    while (outIdx < FRAME_SIZE) {
+        out[outIdx++] = 0.0f;
     }
     
     return 0;
@@ -560,7 +713,6 @@ void rnnoise_set_param(DenoiseState* st, int param, float value) {
             st->maxAttenuation = value;
             break;
         case RNNOISE_PARAM_NOISE_THRESHOLD:
-            st->noiseThreshold = value;
             break;
         case RNNOISE_PARAM_VAD_THRESHOLD:
             st->vadThreshold = value;
@@ -575,7 +727,7 @@ float rnnoise_get_param(DenoiseState* st, int param) {
         case RNNOISE_PARAM_MAX_ATTENUATION:
             return st->maxAttenuation;
         case RNNOISE_PARAM_NOISE_THRESHOLD:
-            return st->noiseThreshold;
+            return 0.5f;
         case RNNOISE_PARAM_VAD_THRESHOLD:
             return st->vadThreshold;
     }
